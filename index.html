@@ -1378,11 +1378,21 @@ function buildWdDetail() {
 
   const TAX_RATE = 0.20315;
   const hasTax = p.accountType === 'taxable' && p.taxMode === 'withholding';
-  const maxYrs = 60;
+  const maxYrs = p.maxYrs || 60;  // 終了年齢を反映
+
+  // withdrawStartYearの安全計算（_paramsが正しく設定されていない場合のフォールバック）
+  const withdrawStartYear = p.withdrawStartYear > 0
+    ? p.withdrawStartYear
+    : (p.withdrawStartMode === 'age' && p.currentAge > 0
+        ? p.withdrawStartValue - p.currentAge
+        : p.withdrawStartValue) || 1;
 
   try {
+  // 中央値トレース：対数正規分布の中央値 = exp((mu - 0.5*vol^2)*t)
+  // 期待値トレース：exp(mu*t) より低くなる（より保守的）
   function traceScenario(muAdj) {
-    const muA = p.muAnnual + muAdj;
+    // 中央値ベース：ドリフト補正済み（幾何平均）
+    const muA = p.muAnnual + muAdj - 0.5 * p.volAnnual * p.volAnnual;
     let v = p.currentVal;
     let remainCost = p.costBasis;
     const rows = [];
@@ -1390,7 +1400,7 @@ function buildWdDetail() {
       v = v * (1 + muA);
       if (y <= p.contribYrs) v += p.monthlyC * 12;
       let gross = 0, tax = 0, net = 0;
-      if (y >= p.withdrawStartYear) {
+      if (y >= withdrawStartYear) {
         gross = p.withdrawType === 'fixed'
           ? Math.min(p.withdrawValue, v)
           : v * (p.withdrawValue / 100);
@@ -1443,7 +1453,7 @@ function buildWdDetail() {
   const tdL = td + 'text-align:left;white-space:normal;line-height:1.4;';
 
   // ─── 表①：積立・運用期間（取り崩し開始前） ───
-  const investRows = med.filter(r => r.y < p.withdrawStartYear && r.y <= (p.maxYrs || 60));
+  const investRows = med.filter(r => r.y < withdrawStartYear && r.y <= maxYrs);
   let investTable = '';
   if (investRows.length > 0) {
     const irows = investRows.map(r => {
@@ -1463,7 +1473,7 @@ function buildWdDetail() {
             <tr style="background:#f0fdf4">
               <th style="${thL}">年</th>
               <th style="${th}">フェーズ</th>
-              <th style="${th}">残高（期待値）</th>
+              <th style="${th}">残高（中央値）</th>
             </tr>
           </thead>
           <tbody>${irows}</tbody>
@@ -1473,27 +1483,29 @@ function buildWdDetail() {
 
   // ─── 表②：取り崩し期間 ───
   // 取り崩し期間の行数：maxYrs-withdrawStartYear+1 まで（終了年齢を超えない）
-  const wdMaxRows = p.maxYrs ? Math.max(0, p.maxYrs - p.withdrawStartYear + 1) : 30;
-  const wdRows = med.filter(r => r.y >= p.withdrawStartYear && r.y <= (p.maxYrs || 60)).slice(0, wdMaxRows);
-  let cumGross = 0, cumTax = 0;
+  const wdMaxRows = Math.max(0, maxYrs - withdrawStartYear + 1);
+  const wdRows = med.filter(r => r.y >= withdrawStartYear && r.y <= maxYrs).slice(0, wdMaxRows);
+  let cumGross = 0, cumTax = 0, cumNet = 0;
 
   // 列定義：NISAは税額・手取り列を出さない
   const sub = (t) => '\n' + '<span style="font-size:0.6rem;font-weight:400;display:block">' + t + '</span>';
   const wdHeaders = hasTax
-    ? `<th style="${thL}width:22%">年</th>
-       <th style="${th}width:16%">取崩額</th>
-       <th style="${th}width:16%">税額${sub('20.315%')}</th>
-       <th style="${th}width:16%">手取り</th>
-       <th style="${th}width:16%">累計取崩</th>
-       <th style="${th}width:14%">残高${sub('期待値')}</th>`
+    ? `<th style="${thL}width:18%">年</th>
+       <th style="${th}width:13%">取崩額${sub('税引前')}</th>
+       <th style="${th}width:13%">税額${sub('20.315%')}</th>
+       <th style="${th}width:13%">手取り</th>
+       <th style="${th}width:14%">累計取崩${sub('税引前')}</th>
+       <th style="${th}width:14%">累計手取り</th>
+       <th style="${th}width:15%">残高${sub('中央値')}</th>`
     : `<th style="${thL}width:30%">年</th>
        <th style="${th}width:23%">取崩額${sub('全額手取り')}</th>
        <th style="${th}width:23%">累計取崩</th>
-       <th style="${th}width:24%">残高${sub('期待値')}</th>`;
+       <th style="${th}width:24%">残高${sub('中央値')}</th>`;
 
   const wdTrows = wdRows.map(r => {
     cumGross += r.gross;
     cumTax   += r.tax;
+    cumNet   += (r.gross - r.tax);
     const ageStr = p.currentAge ? '\n' + '<span style="color:#9ca3af;font-size:0.65rem;display:block">' + (p.currentAge + r.y) + '歳</span>' : '';
     const lowBal = r.balance > 0 && r.balance < (p.withdrawType === 'fixed' ? p.withdrawValue * 3 : p.currentVal * 0.1);
     const balStyle = r.balance <= 0 ? 'color:#b91c1c;font-weight:bold' : lowBal ? 'color:#b45309;font-weight:bold' : '';
@@ -1506,6 +1518,7 @@ function buildWdDetail() {
         <td style="${td}color:${r.tax>0?'#b45309':'#6b7280'}">${r.tax > 0 ? fmt(r.tax) : '—'}</td>
         <td style="${td}color:#15803d">${fmt(net)}</td>
         <td style="${td}color:#6b7280">${fmt(cumGross)}</td>
+        <td style="${td}color:#15803d">${fmt(cumNet)}</td>
         <td style="${td}${balStyle}">${r.balance > 0 ? fmt(r.balance) : '枯渇'}</td>
       </tr>`;
     } else {
