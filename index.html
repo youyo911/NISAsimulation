@@ -878,7 +878,33 @@ function applyPreset(k) {
 // ════════════════════════════════════════════
 // HELPERS
 // ════════════════════════════════════════════
-function randn(){let u=0,v=0;while(!u)u=Math.random();while(!v)v=Math.random();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);}
+// ── シード固定乱数（Mulberry32）＋ Box-Muller変換 ──
+// 同じ入力→全ブラウザで同一結果
+let _seed = 0;
+function _mulberry32() {
+  _seed |= 0; _seed = _seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(_seed ^ _seed >>> 15, 1 | _seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+}
+function _initRng(inputs) {
+  // 入力値からシードを決定論的に生成
+  let h = 2166136261;
+  for (const v of inputs) {
+    const s = String(Math.round(v * 1000));
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+  }
+  _seed = h || 1;
+}
+function randn() {
+  let u, v;
+  do { u = _mulberry32(); } while (!u);
+  do { v = _mulberry32(); } while (!v);
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
 function percentile(sorted,p){const idx=(p/100)*(sorted.length-1);const lo=Math.floor(idx),hi=Math.ceil(idx);return sorted[lo]+(sorted[hi]-sorted[lo])*(idx-lo);}
 function fmt(v){const abs=Math.abs(v),sign=v<0?'−':'';if(abs>=1e8)return sign+(abs/1e8).toFixed(2)+'億円';if(abs>=1e4)return sign+Math.round(abs/10000).toLocaleString()+'万円';return sign+Math.round(abs).toLocaleString()+'円';}
 function fmtPct(v,d=1){return(v>=0?'+':'')+v.toFixed(d)+'%';}
@@ -897,7 +923,6 @@ function showAlert(title, body) {
   document.getElementById('alertTitle').textContent = title;
   document.getElementById('alertBody').textContent  = body;
   box.classList.remove('show');
-  void box.offsetWidth; // reflow for animation
   box.classList.add('show');
   box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -1002,6 +1027,8 @@ function runSim() {
   function totalCostAt(yr){return costBasis+mc.slice(0,yr*12).reduce((a,b)=>a+b,0);}
 
   setTimeout(()=>{
+    // 入力値からシードを初期化（同じ入力→全ブラウザで同一結果）
+    _initRng([currentVal, costBasis, monthlyC, contribYrs, muAnnual, volAnnual, numSim]);
     const mMu=(1+muAnnual)**(1/12)-1, mVol=volAnnual/Math.sqrt(12), drift=mMu-0.5*mVol**2;
 
     // 年次スナップ（取り崩し後の残高）
