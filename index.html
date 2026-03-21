@@ -1117,6 +1117,12 @@ function runSim() {
     renderAll();
     btn.disabled=false;
     status.textContent='';
+    if (typeof gtag === 'function') {
+      gtag('event', 'calc_execute', {
+        page_path: location.pathname,
+        tool_name: 'nisa'
+      });
+    }
     showScreen('screen-result');
   },30);
 }
@@ -1391,14 +1397,17 @@ function buildWdDetail() {
   // 中央値トレース：対数正規分布の中央値 = exp((mu - 0.5*vol^2)*t)
   // 期待値トレース：exp(mu*t) より低くなる（より保守的）
   function traceScenario(muAdj) {
-    // 中央値ベース：ドリフト補正済み（幾何平均）
-    const muA = p.muAnnual + muAdj - 0.5 * p.volAnnual * p.volAnnual;
+    // 月次複利で計算（モンテカルロと同じ精度）
+    const muA = p.muAnnual + muAdj;
+    const mMu = Math.pow(1 + muA, 1/12) - 1;
     let v = p.currentVal;
     let remainCost = p.costBasis;
     const rows = [];
     for (let y = 1; y <= maxYrs; y++) {
-      v = v * (1 + muA);
-      if (y <= p.contribYrs) v += p.monthlyC * 12;
+      for (let m = 0; m < 12; m++) {
+        v = v * (1 + mMu);
+        if (y <= p.contribYrs) v += p.monthlyC;
+      }
       let gross = 0, tax = 0, net = 0;
       if (y >= withdrawStartYear) {
         gross = p.withdrawType === 'fixed'
@@ -1853,14 +1862,105 @@ async function exportPDF() {
       ${yrBlock(5)}${yrBlock(10)}`;
     addPage(pdf, await toCanvas(page1), true);
 
-    // ── P2: 15年後＋20年後 ──
-    addPage(pdf, await toCanvas(yrBlock(15) + yrBlock(20)), false);
+    // ── P2以降: 残りの期間ブロック（5,10以外）──
+    const remainPeriods = simResults._params.activePeriods.filter(y => y !== 5 && y !== 10);
+    for (let i = 0; i < remainPeriods.length; i += 2) {
+      const a = remainPeriods[i], b = remainPeriods[i+1];
+      addPage(pdf, await toCanvas(b ? yrBlock(a) + yrBlock(b) : yrBlock(a)), false);
+    }
 
-    // ── P3: 5年・10年 グラフ ──
-    addPage(pdf, await toCanvas(chartPageHTML(5, 10)), false);
+    // ── グラフページ（activePeriods を2つずつ） ──
+    const ap = simResults._params.activePeriods;
+    for (let i = 0; i < ap.length; i += 2) {
+      const a = ap[i], b = ap[i+1];
+      addPage(pdf, await toCanvas(chartPageHTML(a, b || a)), false);
+    }
 
-    // ── P4: 15年・20年 グラフ ──
-    addPage(pdf, await toCanvas(chartPageHTML(15, 20)), false);
+    // ── 取り崩し詳細ページ（取り崩しありの場合のみ） ──
+    if (simResults._params.withdrawEnabled) {
+      const p = simResults._params;
+      const hasTax = p.accountType === 'taxable' && p.taxMode === 'withholding';
+      const TAX_RATE = 0.20315;
+      const maxYrsPdf = p.maxYrs || 60;
+
+      // 取り崩し詳細テーブルをPDF用に生成
+      const withdrawStartYear = p.withdrawStartYear || 1;
+      const muA = p.muAnnual;
+      const mMu = Math.pow(1 + muA, 1/12) - 1;
+      let v = p.currentVal, remainCost = p.costBasis;
+      const pdfRows = [];
+      for (let y = 1; y <= maxYrsPdf; y++) {
+        for (let m = 0; m < 12; m++) {
+          v = v * (1 + mMu);
+          if (y <= p.contribYrs) v += p.monthlyC;
+        }
+        let gross=0, tax=0, net=0;
+        if (y >= withdrawStartYear) {
+          gross = p.withdrawType === 'fixed' ? Math.min(p.withdrawValue, v) : v*(p.withdrawValue/100);
+          gross = Math.max(0, gross);
+          if (hasTax && gross > 0) {
+            const pr = v>0 ? Math.max(0,v-remainCost)/v : 0;
+            const pp = gross*pr; tax=pp*TAX_RATE; net=gross-tax;
+            remainCost = Math.max(0, remainCost-(gross-pp));
+          } else { net=gross; }
+          v = Math.max(0, v-gross);
+        }
+        pdfRows.push({y, balance:v, gross, tax, net});
+        if (v <= 0) break;
+      }
+
+      const startNote = p.withdrawStartMode==='yearsLater'
+        ? p.withdrawStartValue+'年後から'
+        : p.withdrawStartValue+'歳（'+p.withdrawStartYear+'年後）から';
+      const amtNote = p.withdrawType==='fixed'
+        ? '毎年'+fmt(p.withdrawValue)
+        : '毎年残高の'+p.withdrawValue+'%';
+
+      const TH = 'padding:5px 6px;font-size:10px;color:#555;text-align:right;border-bottom:2px solid #86efac;white-space:nowrap;background:#f0fdf4;';
+      const THl = TH+'text-align:left;';
+      const TD = 'padding:4px 6px;font-size:10px;font-family:"DM Mono",monospace;text-align:right;white-space:nowrap;border-bottom:1px solid #e5e7eb;background:#f0fdf4;';
+      const TDl = TD+'text-align:left;';
+
+      const wdHeaders = hasTax
+        ? `<th style="${THl}">年</th><th style="${TH}">取崩額</th><th style="${TH}">税額</th><th style="${TH}">手取り</th><th style="${TH}">累計取崩</th><th style="${TH}">累計手取り</th><th style="${TH}">残高</th>`
+        : `<th style="${THl}">年</th><th style="${TH}">取崩額（全額手取り）</th><th style="${TH}">累計取崩</th><th style="${TH}">残高（中央値）</th>`;
+
+      let cg=0, ct=0, cn=0;
+      const wdTrows = pdfRows
+        .filter(r => r.y >= withdrawStartYear && r.y <= maxYrsPdf)
+        .map(r => {
+          cg+=r.gross; ct+=r.tax; cn+=(r.gross-r.tax);
+          const net=r.gross-r.tax;
+          const ageStr = p.currentAge ? ' ('+(p.currentAge+r.y)+'歳)' : '';
+          const balColor = r.balance<=0?'color:#b91c1c':r.balance<p.withdrawValue*3?'color:#b45309':'';
+          if (hasTax) {
+            return `<tr><td style="${TDl}">${r.y}年後${ageStr}</td>
+              <td style="${TD}">${fmt(r.gross)}</td>
+              <td style="${TD}color:${r.tax>0?'#b45309':'#6b7280'}">${r.tax>0?fmt(r.tax):'—'}</td>
+              <td style="${TD}color:#15803d">${fmt(net)}</td>
+              <td style="${TD}color:#6b7280">${fmt(cg)}</td>
+              <td style="${TD}color:#15803d">${fmt(cn)}</td>
+              <td style="${TD}${balColor}">${r.balance>0?fmt(r.balance):'枯渇'}</td></tr>`;
+          } else {
+            return `<tr><td style="${TDl}">${r.y}年後${ageStr}</td>
+              <td style="${TD}color:#15803d">${fmt(r.gross)}</td>
+              <td style="${TD}color:#6b7280">${fmt(cg)}</td>
+              <td style="${TD}${balColor}">${r.balance>0?fmt(r.balance):'枯渇'}</td></tr>`;
+          }
+        }).join('');
+
+      const pageWd = `
+        <div style="${BH}">💸 取り崩し詳細（中央値ベース）</div>
+        <div style="font-size:10px;color:#555;padding:6px 10px;background:#f0fdf4;border:1px solid #86efac;border-radius:6px;margin:8px 0">
+          ${startNote}　${amtNote}
+          ${hasTax ? '　税計算あり（元本按分20.315%）' : '　NISA非課税（税額0円）'}
+        </div>
+        <table style="width:100%;border-collapse:collapse">
+          <thead><tr>${wdHeaders}</tr></thead>
+          <tbody>${wdTrows}</tbody>
+        </table>`;
+      addPage(pdf, await toCanvas(pageWd), false);
+    }
 
     // ── P5: 比較＋免責 ──
     const CL = 'padding:6px 10px;font-size:11px;border-bottom:1px solid #e5e7eb;';
